@@ -137,28 +137,30 @@ impl<'a> Controller<'a> {
         self.tick(now, motion)
     }
 
-    fn recording_start_message(&self) -> String {
+    fn log_recording_start(&self) {
         if !self.config.motion.enabled {
-            return "continuous: recording started".into();
+            tracing::info!(event = self.event, mode = "continuous", "recording started");
+            return;
         }
         let Some(sample) = self.detector.last_sample() else {
-            return "motion: recording started".into();
+            tracing::info!(event = self.event, mode = "motion", "recording started");
+            return;
         };
-        // Fast-path samples are lower bounds rather than exact totals.
-        let comparison = if sample.exact { "=" } else { ">=" };
-        format!(
-            "motion: recording started; changed_pixels{comparison}{}/{}; \
-             changed_fraction{comparison}{:.6}; required_pixels={}; region_threshold={}; \
-             pixel_difference_threshold={}; pixel_cutoff={}/255; frame_period={}",
-            sample.changed_pixels,
-            sample.total_pixels,
-            sample.changed_pixels as f64 / sample.total_pixels as f64,
-            sample.required_pixels,
-            self.config.motion.region_threshold,
-            self.config.motion.pixel_difference_threshold,
-            sample.pixel_cutoff,
-            self.config.motion.frame_period,
-        )
+        tracing::info!(
+            event = self.event,
+            mode = "motion",
+            changed_pixels = sample.changed_pixels,
+            total_pixels = sample.total_pixels,
+            changed_fraction = sample.changed_pixels as f64 / sample.total_pixels as f64,
+            // Fast-path samples are lower bounds rather than exact totals.
+            exact = sample.exact,
+            required_pixels = sample.required_pixels,
+            region_threshold = self.config.motion.region_threshold,
+            pixel_difference_threshold = self.config.motion.pixel_difference_threshold,
+            pixel_cutoff = sample.pixel_cutoff,
+            frame_period = self.config.motion.frame_period,
+            "recording started"
+        );
     }
 
     pub fn frame_without_pixels(&mut self, plane_len: usize, stride: usize) -> Result<Decision> {
@@ -190,15 +192,19 @@ impl<'a> Controller<'a> {
             Some(Action::Start) => {
                 self.event += 1;
                 self.recording = true;
-                crate::log(self.recording_start_message());
+                self.log_recording_start();
             }
             Some(Action::Stop) => {
                 self.recording = false;
-                crate::log(if self.config.motion.enabled {
-                    "motion: recording stopped"
-                } else {
-                    "continuous: recording stopped"
-                });
+                tracing::info!(
+                    event = self.event,
+                    mode = if self.config.motion.enabled {
+                        "motion"
+                    } else {
+                        "continuous"
+                    },
+                    "recording stopped"
+                );
             }
             None => {}
         }
@@ -323,11 +329,14 @@ impl<'a> Controller<'a> {
                         frames += 1;
                     }
                     if frames > 0 {
-                        crate::log(format!(
-                            "pre-motion: writing {frames} buffered frames ({:.3}s before trigger)",
-                            packet.timestamp_us.saturating_sub(first_timestamp) as f64
-                                / 1_000_000.0
-                        ));
+                        tracing::info!(
+                            event,
+                            frames,
+                            pre_motion_seconds = packet.timestamp_us.saturating_sub(first_timestamp)
+                                as f64
+                                / 1_000_000.0,
+                            "pre-motion: writing buffered frames"
+                        );
                     }
                     self.writing_event = Some(event);
                 }
@@ -417,25 +426,27 @@ mod tests {
         config.motion.pixel_difference_threshold = 0.15;
         let mut pipeline = Controller::new(&config);
         assert!(pipeline.frame(&vec![40; 4096], 64).unwrap().event.is_none());
-        assert!(pipeline.frame(&vec![180; 4096], 64).unwrap().force_keyframe);
-        let message = pipeline.recording_start_message();
+        let message = crate::logging::tests::capture(None, || {
+            assert!(pipeline.frame(&vec![180; 4096], 64).unwrap().force_keyframe);
+        });
         for expected in [
-            "motion: recording started; changed_pixels=4096/4096",
-            "changed_fraction=1.000000",
+            "recording started",
+            "mode=\"motion\"",
+            "changed_pixels=4096",
+            "total_pixels=4096",
+            "changed_fraction=1",
+            "exact=true",
             "required_pixels=41",
             "region_threshold=0.01",
             "pixel_difference_threshold=0.15",
-            "pixel_cutoff=39/255",
+            "pixel_cutoff=39",
             "frame_period=1",
         ] {
             assert!(message.contains(expected), "{message}");
         }
         pipeline.detector.analyze(&vec![40; 4096], 64).unwrap();
-        assert!(
-            pipeline
-                .recording_start_message()
-                .contains("changed_pixels>=")
-        );
+        let message = crate::logging::tests::capture(None, || pipeline.log_recording_start());
+        assert!(message.contains("exact=false"), "{message}");
     }
 
     #[test]

@@ -37,6 +37,8 @@ stop-on-upgrade = false
 
 [dependencies]
 anyhow = "1.0.104"
+tracing = { version = "0.1.44", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "env-filter"] }
 libc = "0.2.191"
 serde = { version = "1.0.229", features = ["derive"] }
 libcamera = "0.8.0"

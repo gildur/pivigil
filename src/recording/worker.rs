@@ -86,9 +86,10 @@ impl RecordingWorker {
             ready: Condvar::new(),
         });
         let worker = Arc::clone(&shared);
+        let span = tracing::info_span!("recording_worker");
         let thread = thread::Builder::new()
             .name("recording".into())
-            .spawn(move || {
+            .spawn(crate::logging::in_thread(span, move || {
                 let result =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(output, &worker)));
                 let error = match result {
@@ -105,7 +106,7 @@ impl RecordingWorker {
                 state.bytes = 0;
                 state.frames = 0;
                 worker.ready.notify_all();
-            })
+            }))
             .context("start recording worker thread")?;
         Ok(Self {
             shared,
@@ -206,10 +207,11 @@ impl RecordingWorker {
                 .join()
                 .map_err(|_| anyhow::anyhow!("recording worker join failed"))?;
             let state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            crate::log(format!(
-                "recording worker drained; peak backlog: {} bytes, {} frames",
-                state.peak_bytes, state.peak_frames
-            ));
+            tracing::info!(
+                peak_bytes = state.peak_bytes,
+                peak_frames = state.peak_frames,
+                "recording worker drained"
+            );
         }
         self.check_health()
     }
@@ -217,7 +219,7 @@ impl RecordingWorker {
 impl Drop for RecordingWorker {
     fn drop(&mut self) {
         if let Err(error) = self.shutdown() {
-            crate::log(format!("recording shutdown failed: {error:#}"));
+            tracing::error!(error = %format_args!("{error:#}"), "recording shutdown failed");
         }
     }
 }
@@ -283,6 +285,51 @@ mod tests {
     }
     fn sample() -> PacketData<'static> {
         PacketData::Avc(mp4::Bytes::from_static(&[0, 0, 0, 2, 0x65, 0xaa]))
+    }
+    #[test]
+    fn storage_events_inherit_camera_and_recording_worker_context() {
+        let root = super::super::tests::temporary();
+        let settings = Recording {
+            output_dir: root.clone(),
+            ..settings()
+        };
+        let output = crate::logging::tests::capture(None, || {
+            let _camera =
+                tracing::info_span!("camera_capture", camera_id = "test-camera").entered();
+            let mut output = ClipWriter::configured(&settings, &Camera::default());
+            output.set_space_query(|_| {
+                tracing::info!("checking storage on worker");
+                Ok(u64::MAX)
+            });
+            let mut worker = RecordingWorker::spawn(output, &settings).unwrap();
+            worker
+                .headers(&[0x67, 0x64, 0, 0x28], &[0x68, 0x34])
+                .unwrap();
+            worker
+                .write(
+                    1,
+                    0,
+                    UNIX_EPOCH,
+                    &sample(),
+                    &PacketInfo {
+                        vcl: true,
+                        idr: true,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            worker.shutdown().unwrap();
+        });
+        let event = output
+            .lines()
+            .find(|line| line.contains("checking storage on worker"))
+            .expect("storage event");
+        assert!(
+            event.contains("camera_capture{camera_id=\"test-camera\"}"),
+            "{event}"
+        );
+        assert!(event.contains("recording_worker"), "{event}");
+        fs::remove_dir_all(root).unwrap();
     }
     struct GateOutput {
         gate: Arc<(Mutex<bool>, Condvar)>,

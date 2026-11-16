@@ -291,14 +291,19 @@ impl LiveServer {
         let address = listener.local_addr()?;
         let hub = Hub::new(settings, camera);
         let state = Arc::clone(&hub);
+        let span = tracing::info_span!("live_server", listen = %address);
         let worker = thread::Builder::new()
             .name("live-http".into())
             .stack_size(128 * 1024)
-            .spawn(move || accept(listener, state))?;
-        crate::log(format!(
-            "live HTTP viewer: http://{}/; video: /live.mp4",
-            address
-        ));
+            .spawn(crate::logging::in_thread(span, move || {
+                accept(listener, state)
+            }))?;
+        tracing::info!(
+            listen = %address,
+            viewer_url = %format_args!("http://{address}/"),
+            video_path = "/live.mp4",
+            "live HTTP viewer started"
+        );
         Ok(Some(Self {
             hub,
             worker: Some(worker),
@@ -338,7 +343,7 @@ fn accept(listener: TcpListener, hub: Arc<Hub>) {
             }
         }
         match listener.accept() {
-            Ok((mut socket, _)) => {
+            Ok((mut socket, peer)) => {
                 if connections.load(Ordering::Relaxed) >= hub.max_clients + 8 {
                     let _ = response(
                         &mut socket,
@@ -352,13 +357,15 @@ fn accept(listener: TcpListener, hub: Arc<Hub>) {
                 connections.fetch_add(1, Ordering::Relaxed);
                 let guard = Connection(Arc::clone(&connections));
                 let state = Arc::clone(&hub);
+                let span = tracing::debug_span!("live_client", %peer);
                 if let Ok(worker) = thread::Builder::new()
                     .name("live-client".into())
                     .stack_size(128 * 1024)
-                    .spawn(move || {
+                    .spawn(crate::logging::in_thread(span, move || {
                         let _guard = guard;
+                        tracing::debug!("serving live client");
                         let _ = serve(socket, &state);
-                    })
+                    }))
                 {
                     workers.push(worker);
                 }
@@ -676,6 +683,25 @@ mod tests {
         let mut bytes = Vec::new();
         socket.read_to_end(&mut bytes).unwrap();
         bytes
+    }
+    #[test]
+    fn http_threads_inherit_runtime_and_server_context() {
+        let output = crate::logging::tests::capture(Some("debug"), || {
+            let _runtime = tracing::info_span!("test_runtime", camera_index = 3).entered();
+            let server = server();
+            assert!(request(&server, b"GET / HTTP/1.1\r\n\r\n").starts_with(b"HTTP/1.1 200"));
+        });
+        let client = output
+            .lines()
+            .find(|line| line.contains("serving live client"))
+            .expect("client event");
+        for expected in [
+            "test_runtime{camera_index=3}",
+            "live_server{listen=",
+            "live_client{peer=",
+        ] {
+            assert!(client.contains(expected), "{client}");
+        }
     }
     #[test]
     fn http_viewer_status_errors_and_capacity_are_served() {

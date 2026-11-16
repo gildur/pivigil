@@ -30,10 +30,10 @@ impl SoftwareEncoder {
         );
         let mut encoder = native::Encoder::new()?;
         encoder.initialize(camera)?;
-        crate::log(format!(
-            "software H.264 encoder: statically linked OpenH264, QP {}",
-            quality_quantizer(camera.quality)
-        ));
+        tracing::info!(
+            qp = quality_quantizer(camera.quality),
+            "software H.264 encoder: statically linked OpenH264"
+        );
         Ok(Self {
             encoder,
             output: Vec::new(),

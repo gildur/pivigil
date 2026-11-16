@@ -244,10 +244,7 @@ pub struct Encoded<'a> {
 impl Encoder {
     pub fn new(config: &Camera, stride: u32, frame_size: u32) -> Result<Self> {
         let (device, path) = detect_encoder()?;
-        crate::log(format!(
-            "auto-detected hardware H.264 encoder: {}",
-            path.display()
-        ));
+        tracing::info!(device = %path.display(), "auto-detected hardware H.264 encoder");
         let mut encoder = Self {
             device,
             capture: Vec::new(),
@@ -279,10 +276,7 @@ impl Encoder {
         )?;
         self.control(v::V4L2_CID_MPEG_VIDEO_H264_MIN_QP, qp)?;
         self.control(v::V4L2_CID_MPEG_VIDEO_H264_MAX_QP, qp)?;
-        crate::log(format!(
-            "H.264 quality {:.3}: fixed quantizer QP {qp}",
-            c.quality
-        ));
+        tracing::info!(quality = c.quality, qp, "H.264 fixed quantizer");
         self.control(
             v::V4L2_CID_MPEG_VIDEO_H264_PROFILE,
             v::v4l2_mpeg_video_h264_profile_V4L2_MPEG_VIDEO_H264_PROFILE_HIGH as i32,

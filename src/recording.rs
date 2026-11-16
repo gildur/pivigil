@@ -347,11 +347,14 @@ impl ClipWriter {
     fn check_space(&mut self) -> Result<bool> {
         let available = self.free_bytes()? >= self.min_free_bytes;
         if self.space_available != Some(available) {
-            crate::log(if available {
-                "disk space available"
+            if available {
+                tracing::info!("disk space available");
             } else {
-                "disk reserve reached; recording suspended"
-            });
+                tracing::warn!(
+                    min_free_bytes = self.min_free_bytes,
+                    "disk reserve reached; recording suspended"
+                );
+            }
         }
         self.space_available = Some(available);
         Ok(available)
@@ -448,7 +451,7 @@ impl ClipWriter {
             let (path, file) = create_clip(&self.directory, &filename)?;
             self.clip = Some(Clip::new(file, &self.headers, &self.camera, timestamp_us)?);
             self.started_us = timestamp_us;
-            crate::log(format!("opened {}", path.display()));
+            tracing::info!(path = %path.display(), event, "opened recording");
         }
         self.clip
             .as_mut()
@@ -474,7 +477,7 @@ impl Drop for ClipWriter {
     fn drop(&mut self) {
         // Finish valid samples even when camera/device errors unwind the capture loop.
         if let Err(error) = self.finish() {
-            crate::log(format!("finalizing recording failed: {error:#}"));
+            tracing::error!(error = %format_args!("{error:#}"), "finalizing recording failed");
         }
     }
 }

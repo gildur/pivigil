@@ -227,7 +227,8 @@ pub fn run(config: &Config, quit: &AtomicBool, live: Option<&Arc<Hub>>) -> Resul
     let camera = cameras
         .get(config.camera.index as usize)
         .context("configured camera index not found")?;
-    crate::log(format!("acquiring camera {}", camera.id()));
+    tracing::Span::current().record("camera_id", camera.id());
+    tracing::info!(camera_id = camera.id(), "acquiring camera");
     let mut camera = camera.acquire().context("acquire camera")?;
     let mut configuration = camera
         .generate_configuration(&[StreamRole::VideoRecording])
@@ -268,9 +269,9 @@ pub fn run(config: &Config, quit: &AtomicBool, live: Option<&Arc<Hub>>) -> Resul
         .context("configure camera")?;
     let focus = FocusControls::detect(c.autofocus, c.lens_position, camera.controls());
     if focus.mode.is_none() {
-        crate::log("camera has no autofocus control; leaving focus unchanged");
+        tracing::warn!("camera has no autofocus control; leaving focus unchanged");
     } else if !c.autofocus && focus.lens_position.is_none() {
-        crate::log("manual focus selected; camera has no lens-position control");
+        tracing::warn!("manual focus selected; camera has no lens-position control");
     }
     let video = configuration.get(0).unwrap();
     let video_stream = video.stream().context("missing configured video stream")?;
@@ -351,18 +352,15 @@ pub fn run(config: &Config, quit: &AtomicBool, live: Option<&Arc<Hub>>) -> Resul
             .map_err(|(_, error)| error)
             .context("queue initial camera request")?;
     }
-    crate::log(format!(
-        "camera started; capturing original {}x{} frames; motion detection: {}; encoder backend: {:?}{}",
-        c.width,
-        c.height,
-        config.recording.enabled && config.motion.enabled,
-        backend,
-        if live.is_some() {
-            format!("; streaming: enabled; listen: {}", config.stream.listen)
-        } else {
-            String::new()
-        }
-    ));
+    tracing::info!(
+        width = c.width,
+        height = c.height,
+        motion_detection = config.recording.enabled && config.motion.enabled,
+        encoder_backend = ?backend,
+        streaming = live.is_some(),
+        listen = ?live.map(|_| config.stream.listen),
+        "camera started"
+    );
     let launched = Instant::now();
     let mut last_frame: Option<Instant> = None;
     let mut last_capture: Option<(u32, u64)> = None;
@@ -413,15 +411,16 @@ pub fn run(config: &Config, quit: &AtomicBool, live: Option<&Arc<Hub>>) -> Resul
                 let steps = metadata.sequence().wrapping_sub(sequence);
                 let gap_us = timestamp_us.saturating_sub(previous_us);
                 if (steps > 1 && steps < 1 << 31) || gap_us > 1_500_000 / u64::from(c.framerate) {
-                    crate::log(format!(
-                        "camera frame gap: {:.3}ms, sequence advanced {steps}",
-                        gap_us as f64 / 1000.0
-                    ));
+                    tracing::warn!(
+                        gap_ms = gap_us as f64 / 1000.0,
+                        sequence_steps = steps,
+                        "camera frame gap"
+                    );
                 }
             }
             last_capture = Some((metadata.sequence(), timestamp_us));
             if last_frame.is_none() {
-                crate::log("first usable camera frame received");
+                tracing::info!("first usable camera frame received");
             }
             last_frame = Some(Instant::now());
             let layout = layouts
