@@ -41,7 +41,6 @@ libc = "0.2.191"
 serde = { version = "1.0.229", features = ["derive"] }
 libcamera = "0.8.0"
 v4l2-sys-mit = "0.3.0"
-signal-hook = { version = "0.4.6", default-features = false }
 toml = { version = "1.2.1", default-features = false, features = ["std", "serde", "parse"] }
 mp4 = "0.14.0"
 memchr = "2.8.3"

@@ -8,18 +8,15 @@ mod overlay;
 mod pre_roll;
 mod process_guard;
 mod recording;
+mod shutdown;
 mod state;
 mod storage;
 
 use anyhow::{Context, Result, bail};
 use config::Config;
-use signal_hook::consts::{SIGINT, SIGTERM};
 use std::{
     path::PathBuf,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::atomic::{AtomicBool, Ordering},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -103,14 +100,12 @@ fn main() -> Result<()> {
         println!("configuration valid");
         return Ok(());
     }
-    let quit = Arc::new(AtomicBool::new(false));
-    signal_hook::flag::register(SIGTERM, Arc::clone(&quit))?;
-    signal_hook::flag::register(SIGINT, Arc::clone(&quit))?;
+    let quit = shutdown::install()?;
     // SAFETY: umask takes an integer and retains no pointers.
     unsafe {
         libc::umask(0o027);
     }
     // Install before libcamera initializes any threads or IPA modules. All threads inherit it.
     process_guard::install()?;
-    run(&config, &quit)
+    run(&config, quit)
 }
