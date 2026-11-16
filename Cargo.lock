@@ -458,7 +458,6 @@ dependencies = [
  "fontdue",
  "libc",
  "libcamera",
- "memchr",
  "mp4",
  "openh264-sys2",
  "serde",

@@ -87,7 +87,9 @@ impl std::ops::Deref for PacketData<'_> {
 
 fn next_start_code(data: &[u8], mut offset: usize) -> Option<(usize, usize)> {
     while offset + 3 < data.len() {
-        offset += memchr::memchr(0, &data[offset..data.len() - 3])?;
+        offset += data[offset..data.len() - 3]
+            .iter()
+            .position(|&byte| byte == 0)?;
         let prefix = if data[offset..].starts_with(&[0, 0, 0, 1]) {
             4
         } else if data[offset..].starts_with(&[0, 0, 1]) {

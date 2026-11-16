@@ -43,7 +43,6 @@ libcamera = "0.8.0"
 v4l2-sys-mit = "0.3.0"
 toml = { version = "1.2.1", default-features = false, features = ["std", "serde", "parse"] }
 mp4 = "0.14.0"
-memchr = "2.8.3"
 fontdue = { version = "0.9.5", default-features = false, features = ["std", "simd"] }
 # Compile OpenH264 from the crate's bundled source and link it into the executable.
 openh264-sys2 = { version = "0.9.10", default-features = false, features = ["source"] }
