@@ -344,17 +344,19 @@ impl ClipWriter {
         crate::storage::free_bytes(&self.directory)
     }
 
-    fn check_space(&mut self) -> Result<bool> {
-        let available = self.free_bytes()? >= self.min_free_bytes;
-        if self.space_available != Some(available) {
-            if available {
-                tracing::info!("disk space available");
-            } else {
-                tracing::warn!(
-                    min_free_bytes = self.min_free_bytes,
-                    "disk reserve reached; recording suspended"
-                );
-            }
+    fn check_space(&mut self, event: u64, filename: &str) -> Result<bool> {
+        let free_bytes = self.free_bytes()?;
+        let available = free_bytes >= self.min_free_bytes;
+        if !available {
+            tracing::warn!(
+                path = %self.directory.join(filename).display(),
+                event,
+                free_bytes,
+                min_free_bytes = self.min_free_bytes,
+                "disk reserve reached; recording skipped"
+            );
+        } else if self.space_available != Some(true) {
+            tracing::info!("disk space available");
         }
         self.space_available = Some(available);
         Ok(available)
@@ -445,7 +447,7 @@ impl ClipWriter {
                 "encoder IDR has missing or invalid SPS/PPS headers"
             );
             let filename = recording_filename(&self.filename_format, captured_at)?;
-            if !self.check_space()? {
+            if !self.check_space(event, &filename)? {
                 return Ok(());
             }
             let (path, file) = create_clip(&self.directory, &filename)?;
@@ -792,6 +794,54 @@ mod tests {
                 mp4::Mp4Reader::read_header(&file, file.metadata().unwrap().len()).unwrap();
             assert!(mp4.read_sample(1, 1).unwrap().unwrap().is_sync);
         }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn every_low_space_recording_attempt_warns_with_context() {
+        let root = temporary();
+        let settings = Recording {
+            output_dir: root.clone(),
+            min_free_mb: 1,
+            ..Default::default()
+        };
+        let reserve = settings.min_free_mb * 1024 * 1024;
+        let mut writer = ClipWriter::configured(&settings, &Camera::default());
+        writer.set_space_query(move |_| Ok(reserve - 1));
+        writer.inspect(HEADERS).unwrap();
+        let idr = writer.inspect(IDR).unwrap();
+        let inter = writer.inspect(INTER).unwrap();
+        let at = UNIX_EPOCH + Duration::from_secs(1_794_343_684);
+        let output = crate::logging::tests::capture(None, || {
+            // Retry the same event, then start a new one while space stays low.
+            for (event, second) in [(1, 0), (1, 1), (2, 2)] {
+                writer
+                    .write(event, second * 1_000_000, at, IDR, &idr)
+                    .unwrap();
+                writer
+                    .write(event, second * 1_000_000 + 1, at, INTER, &inter)
+                    .unwrap();
+            }
+        });
+        let warnings: Vec<_> = output
+            .lines()
+            .filter(|line| line.contains("WARN"))
+            .collect();
+        assert_eq!(warnings.len(), 3, "{output}");
+        let path = root.join(recording_filename(&settings.filename_format, at).unwrap());
+        for (warning, event) in warnings.iter().zip([1, 1, 2]) {
+            for expected in [
+                "disk reserve reached; recording skipped".to_owned(),
+                format!("path={}", path.display()),
+                format!("event={event}"),
+                format!("free_bytes={}", reserve - 1),
+                format!("min_free_bytes={reserve}"),
+            ] {
+                assert!(warning.contains(&expected), "{warning}");
+            }
+        }
+        writer.finish().unwrap();
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
         fs::remove_dir_all(root).unwrap();
     }
 

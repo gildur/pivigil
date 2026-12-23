@@ -95,7 +95,8 @@ max_file_seconds = 300
 # Free-space reserve in MiB, integer 1..1000000. Check before opening each new MP4,
 # including rotation. Open clips finish without further checks and may use space
 # below the reserve. Below it, skip new files and retry at subsequent keyframes
-# while recording is requested. Never delete existing files.
+# while recording is requested. Warn on every skipped new-file attempt, including
+# retries, with the path, event, free bytes and reserve. Never delete existing files.
 # Filesystem I/O and space checks run on a bounded worker thread; temporary NAS
 # delays do not block capture. Sustained storage overload is reported as an error.
 min_free_mb = 256
