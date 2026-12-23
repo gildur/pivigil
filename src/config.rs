@@ -123,6 +123,7 @@ pub struct Recording {
     pub post_motion_seconds: u64,
     pub max_file_seconds: u64,
     pub min_free_mb: u64,
+    pub retention_seconds: u64,
 }
 
 impl Default for Recording {
@@ -137,6 +138,7 @@ impl Default for Recording {
             post_motion_seconds: 4,
             max_file_seconds: 300,
             min_free_mb: 256,
+            retention_seconds: 0,
         }
     }
 }
@@ -349,6 +351,14 @@ impl Config {
             (1..=1_000_000).contains(&r.min_free_mb),
             "recording.min_free_mb must be 1..1000000"
         );
+        ensure!(
+            r.retention_seconds == 0
+                || Path::new(&r.filename_format)
+                    .extension()
+                    .and_then(|extension| extension.to_str())
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("mp4")),
+            "recording.filename_format must end in .mp4 when retention is enabled"
+        );
         let o = &self.overlay;
         ensure!(
             (8..=72).contains(&o.font_size),
@@ -465,6 +475,38 @@ mod tests {
         config.validate().unwrap();
         config.motion.enabled = true;
         config.recording.enabled = false;
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn retention_is_opt_in_and_requires_mp4_filenames() {
+        let omitted: Config = toml::from_str("[recording]").unwrap();
+        assert_eq!(omitted.recording.retention_seconds, 0);
+        omitted.validate().unwrap();
+        for seconds in [1, 86_400, 604_800, i64::MAX as u64] {
+            let config: Config =
+                toml::from_str(&format!("[recording]\nretention_seconds={seconds}")).unwrap();
+            assert_eq!(config.recording.retention_seconds, seconds);
+            config.validate().unwrap();
+        }
+        for invalid in ["-1", "1.5", "'7d'", "true"] {
+            assert!(
+                toml::from_str::<Config>(&format!("[recording]\nretention_seconds={invalid}"))
+                    .is_err()
+            );
+        }
+        let mut config = Config::default();
+        config.recording.filename_format = "custom.video".into();
+        config.validate().unwrap();
+        config.recording.retention_seconds = 86_400;
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("must end in .mp4")
+        );
+        config.recording.filename_format = "custom.MP4".into();
         config.validate().unwrap();
     }
 

@@ -6,7 +6,7 @@ use std::{
     collections::VecDeque,
     sync::{Arc, Condvar, Mutex},
     thread::{self, JoinHandle},
-    time::SystemTime,
+    time::{Duration, Instant, SystemTime},
 };
 
 const MAX_FRAMES: usize = 2048;
@@ -49,6 +49,7 @@ trait Output: Send + 'static {
     fn headers(&mut self, headers: &[u8]) -> Result<()>;
     fn frame(&mut self, frame: &Frame) -> Result<()>;
     fn finish(&mut self) -> Result<()>;
+    fn maintain(&mut self) {}
 }
 impl Output for ClipWriter {
     fn headers(&mut self, headers: &[u8]) -> Result<()> {
@@ -66,6 +67,9 @@ impl Output for ClipWriter {
     fn finish(&mut self) -> Result<()> {
         ClipWriter::finish(self)
     }
+    fn maintain(&mut self) {
+        ClipWriter::maintain(self);
+    }
 }
 
 impl RecordingWorker {
@@ -73,6 +77,13 @@ impl RecordingWorker {
         Self::spawn(ClipWriter::configured(settings, camera), settings)
     }
     fn spawn(output: impl Output, settings: &Recording) -> Result<Self> {
+        Self::spawn_with_maintenance_interval(output, settings, Duration::from_secs(60))
+    }
+    fn spawn_with_maintenance_interval(
+        output: impl Output,
+        settings: &Recording,
+        maintenance_interval: Duration,
+    ) -> Result<Self> {
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
                 commands: VecDeque::new(),
@@ -90,8 +101,9 @@ impl RecordingWorker {
         let thread = thread::Builder::new()
             .name("recording".into())
             .spawn(crate::logging::in_thread(span, move || {
-                let result =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(output, &worker)));
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    run(output, &worker, maintenance_interval)
+                }));
                 let error = match result {
                     Ok(Ok(())) => None,
                     Ok(Err(error)) => Some(format!("{error:#}")),
@@ -224,19 +236,26 @@ impl Drop for RecordingWorker {
     }
 }
 
-fn run(mut output: impl Output, shared: &Shared) -> Result<()> {
+fn run(mut output: impl Output, shared: &Shared, maintenance_interval: Duration) -> Result<()> {
+    output.maintain();
+    let mut next_maintenance = Instant::now() + maintenance_interval;
     loop {
         let command = {
             let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            loop {
-                if let Some(command) = state.commands.pop_front() {
-                    break Some(command);
+            while state.commands.is_empty() && !state.stopping {
+                let timeout = next_maintenance.saturating_duration_since(Instant::now());
+                if timeout.is_zero() {
+                    break;
                 }
-                if state.stopping {
-                    break None;
-                }
-                state = shared.ready.wait(state).unwrap_or_else(|e| e.into_inner());
+                (state, _) = shared
+                    .ready
+                    .wait_timeout(state, timeout)
+                    .unwrap_or_else(|e| e.into_inner());
             }
+            if state.commands.is_empty() && state.stopping {
+                break;
+            }
+            state.commands.pop_front()
         };
         if let Some(command) = command {
             let (bytes, frames) = match command {
@@ -257,8 +276,10 @@ fn run(mut output: impl Output, shared: &Shared) -> Result<()> {
             // Include the in-flight frame in both bounds until its I/O finishes.
             state.bytes -= bytes;
             state.frames -= frames;
-        } else {
-            break;
+        }
+        if Instant::now() >= next_maintenance {
+            output.maintain();
+            next_maintenance = Instant::now() + maintenance_interval;
         }
     }
     output.finish()
@@ -285,6 +306,66 @@ mod tests {
     }
     fn sample() -> PacketData<'static> {
         PacketData::Avc(mp4::Bytes::from_static(&[0, 0, 0, 2, 0x65, 0xaa]))
+    }
+    struct RetentionOutput {
+        writer: ClipWriter,
+        passes: mpsc::Sender<()>,
+    }
+    impl Output for RetentionOutput {
+        fn headers(&mut self, headers: &[u8]) -> Result<()> {
+            Output::headers(&mut self.writer, headers)
+        }
+        fn frame(&mut self, frame: &Frame) -> Result<()> {
+            Output::frame(&mut self.writer, frame)
+        }
+        fn finish(&mut self) -> Result<()> {
+            self.writer.finish()
+        }
+        fn maintain(&mut self) {
+            self.writer.maintain();
+            self.passes.send(()).unwrap();
+        }
+    }
+    #[test]
+    fn retention_runs_at_startup_and_periodically_without_recording_commands() {
+        let root = super::super::tests::temporary();
+        let settings = Recording {
+            output_dir: root.clone(),
+            retention_seconds: 1,
+            ..settings()
+        };
+        let expired = root.join("expired.mp4");
+        let create_expired = || {
+            fs::write(&expired, b"expired video").unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&expired)
+                .unwrap()
+                .set_modified(UNIX_EPOCH)
+                .unwrap();
+        };
+        create_expired();
+        let (passes, receiver) = mpsc::channel();
+        let mut worker = RecordingWorker::spawn_with_maintenance_interval(
+            RetentionOutput {
+                writer: ClipWriter::configured(&settings, &Camera::default()),
+                passes,
+            },
+            &settings,
+            Duration::from_millis(10),
+        )
+        .unwrap();
+        receiver.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(!expired.exists(), "startup cleanup did not remove the file");
+        create_expired();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while expired.exists() {
+            receiver
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap();
+        }
+        worker.shutdown().unwrap();
+        fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn storage_events_inherit_camera_and_recording_worker_context() {

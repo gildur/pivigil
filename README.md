@@ -7,6 +7,7 @@ space live and save recordings to review later.
 - Include footage from before and after motion events.
 - Watch live video in a web browser or VLC.
 - Save dated video clips to local or network storage.
+- Optionally delete recordings after a configured retention duration.
 - Add a camera label, date and time to the video.
 
 See the [configuration reference](pivigil.toml) for available settings.

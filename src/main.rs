@@ -38,6 +38,13 @@ fn run(config: &Config, quit: &AtomicBool) -> Result<()> {
         "continuous"
     };
     tracing::info!(mode, "recording mode");
+    if config.recording.enabled && config.recording.retention_seconds > 0 {
+        tracing::info!(
+            retention_seconds = config.recording.retention_seconds,
+            cleanup_interval_seconds = 60,
+            "recording retention enabled"
+        );
+    }
     let stream = live::LiveServer::start(&config.stream, &config.camera)?;
     while !quit.load(Ordering::Relaxed) {
         let _capture = tracing::info_span!(

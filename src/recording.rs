@@ -11,7 +11,7 @@ use std::{
     io::{self, BufWriter, Write},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
-    time::SystemTime,
+    time::{Duration, SystemTime},
 };
 
 const TIMESCALE: u32 = 90_000;
@@ -287,12 +287,14 @@ pub struct ClipWriter {
     filename_format: String,
     max_file_us: u64,
     min_free_bytes: u64,
+    retention: Duration,
     space_available: Option<bool>,
     #[cfg(test)]
     space_query: Option<SpaceQuery>,
     camera: Camera,
     headers: Headers,
     clip: Option<Clip>,
+    clip_path: Option<PathBuf>,
     event: Option<u64>,
     started_us: u64,
 }
@@ -317,12 +319,14 @@ impl ClipWriter {
             filename_format: settings.filename_format.clone(),
             max_file_us: settings.max_file_seconds * 1_000_000,
             min_free_bytes: settings.min_free_mb * 1024 * 1024,
+            retention: Duration::from_secs(settings.retention_seconds),
             space_available: None,
             #[cfg(test)]
             space_query: None,
             camera: camera.clone(),
             headers: Headers::default(),
             clip: None,
+            clip_path: None,
             event: None,
             started_us: 0,
         }
@@ -342,6 +346,23 @@ impl ClipWriter {
             return query(&self.directory);
         }
         crate::storage::free_bytes(&self.directory)
+    }
+
+    pub(super) fn maintain(&mut self) {
+        if self.enabled
+            && let Err(error) = crate::storage::remove_expired_recordings(
+                &self.directory,
+                self.clip_path.as_deref(),
+                self.retention,
+                SystemTime::now(),
+            )
+        {
+            tracing::warn!(
+                path = %self.directory.display(),
+                error = %format_args!("{error:#}"),
+                "recording retention failed"
+            );
+        }
     }
 
     fn check_space(&mut self, event: u64, filename: &str) -> Result<bool> {
@@ -454,6 +475,7 @@ impl ClipWriter {
             self.clip = Some(Clip::new(file, &self.headers, &self.camera, timestamp_us)?);
             self.started_us = timestamp_us;
             tracing::info!(path = %path.display(), event, "opened recording");
+            self.clip_path = Some(path);
         }
         self.clip
             .as_mut()
@@ -465,6 +487,7 @@ impl ClipWriter {
         if let Some(clip) = self.clip.take() {
             clip.finish()?;
         }
+        self.clip_path = None;
         Ok(())
     }
 
@@ -795,6 +818,99 @@ mod tests {
             assert!(mp4.read_sample(1, 1).unwrap().unwrap().is_sync);
         }
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn retention_preserves_an_active_clip_until_it_is_closed() {
+        let root = temporary();
+        let settings = Recording {
+            output_dir: root.clone(),
+            retention_seconds: 1,
+            min_free_mb: 1,
+            ..Default::default()
+        };
+        let mut writer = ClipWriter::configured(&settings, &Camera::default());
+        writer.inspect(HEADERS).unwrap();
+        let idr = writer.inspect(IDR).unwrap();
+        writer.write(1, 0, SystemTime::now(), IDR, &idr).unwrap();
+        let path = writer.clip_path.clone().unwrap();
+        let file = File::options().write(true).open(&path).unwrap();
+        file.set_modified(UNIX_EPOCH).unwrap();
+        writer.maintain();
+        assert!(path.exists());
+        writer.finish().unwrap();
+        assert!(writer.clip_path.is_none());
+        file.set_modified(UNIX_EPOCH).unwrap();
+        writer.maintain();
+        assert!(!path.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn retention_frees_space_and_recording_recovers_at_the_next_keyframe() {
+        let root = temporary();
+        let expired = root.join("old.mp4");
+        fs::write(&expired, b"expired video").unwrap();
+        File::options()
+            .write(true)
+            .open(&expired)
+            .unwrap()
+            .set_modified(UNIX_EPOCH)
+            .unwrap();
+        let settings = Recording {
+            output_dir: root.clone(),
+            retention_seconds: 1,
+            min_free_mb: 1,
+            ..Default::default()
+        };
+        let mut writer = ClipWriter::configured(&settings, &Camera::default());
+        let occupying_space = expired.clone();
+        writer.set_space_query(move |_| {
+            Ok(if occupying_space.exists() {
+                0
+            } else {
+                1024 * 1024
+            })
+        });
+        writer.inspect(HEADERS).unwrap();
+        let idr = writer.inspect(IDR).unwrap();
+        let at = SystemTime::now();
+        writer.write(1, 0, at, IDR, &idr).unwrap();
+        assert!(writer.clip.is_none());
+        writer.maintain();
+        assert!(!expired.exists());
+        writer.write(1, 1_000_000, at, IDR, &idr).unwrap();
+        let path = writer.clip_path.clone().unwrap();
+        writer.finish().unwrap();
+        let file = File::open(path).unwrap();
+        let mp4 = mp4::Mp4Reader::read_header(&file, file.metadata().unwrap().len()).unwrap();
+        assert_eq!(mp4.sample_count(1).unwrap(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn retention_failures_warn_without_stopping_recording_and_disabled_recording_skips_cleanup() {
+        let root = temporary().join("missing");
+        let mut settings = Recording {
+            output_dir: root,
+            retention_seconds: 1,
+            min_free_mb: 1,
+            ..Default::default()
+        };
+        let mut writer = ClipWriter::configured(&settings, &Camera::default());
+        let logs = crate::logging::tests::capture(None, || writer.maintain());
+        assert!(logs.contains("WARN"), "{logs}");
+        assert!(logs.contains("recording retention failed"), "{logs}");
+        settings.enabled = false;
+        let mut disabled = ClipWriter::configured(&settings, &Camera::default());
+        assert!(crate::logging::tests::capture(None, || disabled.maintain()).is_empty());
+        fs::create_dir(&settings.output_dir).unwrap();
+        writer.inspect(HEADERS).unwrap();
+        let idr = writer.inspect(IDR).unwrap();
+        writer.write(1, 0, SystemTime::now(), IDR, &idr).unwrap();
+        assert!(writer.clip.is_some());
+        writer.finish().unwrap();
+        fs::remove_dir_all(settings.output_dir.parent().unwrap()).unwrap();
     }
 
     #[test]
